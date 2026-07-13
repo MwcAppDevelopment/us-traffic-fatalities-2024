@@ -4,9 +4,13 @@ import { feature } from 'topojson-client'
 import statesTopo from 'us-atlas/states-10m.json'
 import { ArrowDownRight, ArrowUpRight, BookOpen, CarFront, ChevronDown, Info, Map as MapIcon, RotateCcw } from 'lucide-react'
 import raw from './data/fars2024.json'
+import LocationExplorer from './LocationExplorer'
 
 const F = Object.fromEntries(raw.meta.fields.map((field, index) => [field, index]))
+const C = Object.fromEntries(raw.meta.crashFields.map((field, index) => [field, index]))
 const stateById = new Map(raw.states.map((state) => [state.id, state]))
+const countyById = new Map(raw.counties.map((county) => [county.id, county]))
+const crashByCase = new Map(raw.crashes.map((crash) => [crash[C.case], crash]))
 const number = new Intl.NumberFormat('en-US')
 const decimal = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1, minimumFractionDigits: 1 })
 const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
@@ -107,31 +111,56 @@ function Kpi({ label, value, note, icon }) {
   return <div className="kpi"><div className="kpi-top"><span>{label}</span>{icon}</div><strong>{value}</strong><small>{note}</small></div>
 }
 
+const defaultFilters = { state: 'All', county: 'All', month: 'All', road: 'All', user: 'All', route: 'All', functional: 'All', intersection: 'All', relation: 'All' }
+
+function crashMatches(crash, filters, ignore = []) {
+  if (!crash) return false
+  return (ignore.includes('state') || filters.state === 'All' || crash[C.state] === Number(filters.state)) &&
+    (ignore.includes('county') || filters.county === 'All' || crash[C.county] === Number(filters.county)) &&
+    (filters.month === 'All' || crash[C.month] === Number(filters.month)) &&
+    (filters.road === 'All' || crash[C.road] === filters.road) &&
+    (filters.route === 'All' || crash[C.route] === filters.route) &&
+    (filters.functional === 'All' || crash[C.functional] === filters.functional) &&
+    (filters.intersection === 'All' || crash[C.intersection] === filters.intersection) &&
+    (filters.relation === 'All' || crash[C.roadRelation] === filters.relation)
+}
+
 export default function App() {
-  const [filters, setFilters] = useState({ state: 'All', month: 'All', road: 'All', user: 'All' })
+  const [filters, setFilters] = useState(defaultFilters)
   const [mapMetric, setMapMetric] = useState('rate')
+  const [selectedCrash, setSelectedCrash] = useState(null)
   const update = (key, value) => setFilters((old) => ({ ...old, [key]: value }))
+  const updateState = (state, county = 'All') => setFilters((old) => ({ ...old, state, county }))
   const filtered = useMemo(() => raw.records.filter((row) =>
-    (filters.state === 'All' || row[F.state] === Number(filters.state)) &&
-    (filters.month === 'All' || row[F.month] === Number(filters.month)) &&
-    (filters.road === 'All' || row[F.road] === filters.road) &&
-    (filters.user === 'All' || row[F.user] === filters.user)
+    crashMatches(crashByCase.get(row[F.case]), filters) && (filters.user === 'All' || row[F.user] === filters.user)
   ), [filters])
-  const selectedPopulation = filters.state === 'All' ? nationalPopulation : stateById.get(Number(filters.state)).population
-  const uniqueCrashes = new Set(filtered.map((row) => row[F.case])).size
+  const filteredCaseIds = useMemo(() => new Set(filtered.map((row) => row[F.case])), [filtered])
+  const filteredCrashes = useMemo(() => [...filteredCaseIds].map((id) => crashByCase.get(id)).filter(Boolean), [filteredCaseIds])
+  const selectedPopulation = filters.county !== 'All' ? countyById.get(Number(filters.county)).population : filters.state === 'All' ? nationalPopulation : stateById.get(Number(filters.state)).population
+  const uniqueCrashes = filteredCaseIds.size
   const days = filters.month === 'All' ? 366 : monthDays[Number(filters.month) - 1]
   const nationalShare = filtered.length / raw.meta.fatalities * 100
   const stateStats = useMemo(() => {
     const map = new Map(raw.states.map((state) => [state.id, { count: 0, rate: 0 }]))
-    const mapRecords = raw.records.filter((row) =>
-      (filters.month === 'All' || row[F.month] === Number(filters.month)) &&
-      (filters.road === 'All' || row[F.road] === filters.road) &&
-      (filters.user === 'All' || row[F.user] === filters.user))
+    const mapRecords = raw.records.filter((row) => crashMatches(crashByCase.get(row[F.case]), filters, ['state', 'county']) && (filters.user === 'All' || row[F.user] === filters.user))
     mapRecords.forEach((row) => map.get(row[F.state]).count += 1)
     map.forEach((stat, id) => { stat.rate = stat.count / stateById.get(id).population * 100000 })
     return map
-  }, [filters.month, filters.road, filters.user])
+  }, [filters])
   const ranking = [...stateStats].map(([id, stat]) => ({ id, ...stateById.get(id), ...stat })).sort((a, b) => b[mapMetric] - a[mapMetric]).slice(0, 8)
+  const countyStats = useMemo(() => {
+    const map = new Map()
+    raw.records.forEach((row) => {
+      const crash = crashByCase.get(row[F.case])
+      if (!crashMatches(crash, filters, ['county']) || (filters.user !== 'All' && row[F.user] !== filters.user)) return
+      const id = crash[C.county]
+      if (!map.has(id)) map.set(id, { count: 0, rate: 0 })
+      map.get(id).count += 1
+    })
+    map.forEach((stat, id) => { const county = countyById.get(id); stat.rate = county ? stat.count / county.population * 100000 : 0 })
+    return map
+  }, [filters])
+  const countyRanking = [...countyStats].map(([id, stat]) => ({ id, ...countyById.get(id), ...stat })).filter((county) => county.name).sort((a, b) => b.rate - a.rate)
   const monthly = countBy(filtered, 'month', Array.from({ length: 12 }, (_, i) => i + 1))
   const roadUsers = countBy(filtered, 'user')
   const ages = countBy(filtered, 'age', ['0–15', '16–24', '25–34', '35–44', '45–54', '55–64', '65–74', '75+', 'Unknown'])
@@ -143,7 +172,7 @@ export default function App() {
   ]
 
   return <>
-    <header><a className="brand" href="#top"><span><CarFront size={18} /></span><b>RoadRisk</b><em>/ FARS 2024</em></a><nav><a href="#geography">Geography</a><a href="#patterns">Patterns</a><a href="#about">About the data</a></nav><a className="source-link" href={raw.meta.farsUrl}>NHTSA source <ArrowUpRight size={14} /></a></header>
+    <header><a className="brand" href="#top"><span><CarFront size={18} /></span><b>RoadRisk</b><em>/ FARS 2024</em></a><nav><a href="#geography">States</a><a href="#locations">Locations</a><a href="#patterns">Patterns</a><a href="#about">About</a></nav><a className="source-link" href={raw.meta.farsUrl}>NHTSA source <ArrowUpRight size={14} /></a></header>
     <main id="top">
       <section className="hero">
         <div><span className="eyebrow">United States · Annual FARS data</span><h1>Every number was<br />someone’s <i>journey.</i></h1><p>Explore when, where, and for whom fatal traffic crashes happened across the U.S. in 2024.</p></div>
@@ -152,26 +181,28 @@ export default function App() {
 
       <section className="filterbar">
         <div className="filter-title"><span><MapIcon size={18} /></span><div><b>Explore the data</b><small>Filters update every chart</small></div></div>
-        <Select label="State" value={filters.state} onChange={(v) => update('state', v)}><option value="All">All states</option>{raw.states.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</Select>
+        <Select label="State" value={filters.state} onChange={(v) => updateState(v)}><option value="All">All states</option>{raw.states.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</Select>
         <Select label="Month" value={filters.month} onChange={(v) => update('month', v)}><option value="All">All months</option>{months.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}</Select>
         <Select label="Road context" value={filters.road} onChange={(v) => update('road', v)}><option>All</option><option>Urban</option><option>Rural</option><option>Unknown</option></Select>
         <Select label="Road user" value={filters.user} onChange={(v) => update('user', v)}><option>All</option>{['Vehicle occupant', 'Motorcyclist', 'Pedestrian', 'Cyclist', 'Other / unknown'].map((v) => <option key={v}>{v}</option>)}</Select>
-        <button className="reset" onClick={() => setFilters({ state: 'All', month: 'All', road: 'All', user: 'All' })}><RotateCcw size={16} /> Reset</button>
+        <button className="reset" onClick={() => { setFilters(defaultFilters); setSelectedCrash(null) }}><RotateCcw size={16} /> Reset</button>
       </section>
 
       <section className="kpis">
         <Kpi label="Fatalities" value={number.format(filtered.length)} note={`${decimal.format(nationalShare)}% of the U.S. total`} icon={<span className="dot coral" />} />
         <Kpi label="Fatal crashes" value={number.format(uniqueCrashes)} note="Unique FARS crash records" icon={<span className="dot navy" />} />
         <Kpi label="Average per day" value={decimal.format(filtered.length / days)} note={filters.month === 'All' ? 'Across the 2024 leap year' : `During ${months[Number(filters.month) - 1]}`} icon={<span className="dot amber" />} />
-        <Kpi label="Rate per 100k" value={decimal.format(filtered.length / selectedPopulation * 100000)} note={filters.state === 'All' ? 'Using 2024 U.S. population' : `Using ${stateById.get(Number(filters.state)).name} population`} icon={<span className="dot teal" />} />
+        <Kpi label="Rate per 100k" value={decimal.format(filtered.length / selectedPopulation * 100000)} note={filters.county !== 'All' ? `Using ${countyById.get(Number(filters.county)).name} population` : filters.state === 'All' ? 'Using 2024 U.S. population' : `Using ${stateById.get(Number(filters.state)).name} population`} icon={<span className="dot teal" />} />
       </section>
 
       <section className="map-section" id="geography">
         <div className="section-heading"><div><span className="eyebrow">Geography</span><h2>The burden is not evenly shared.</h2><p>Click a state to focus every view. Rates use Census 2024 population estimates.</p></div><div className="toggle"><button className={mapMetric === 'rate' ? 'active' : ''} onClick={() => setMapMetric('rate')}>Rate</button><button className={mapMetric === 'count' ? 'active' : ''} onClick={() => setMapMetric('count')}>Count</button></div></div>
-        <div className="map-grid"><USMap stateStats={stateStats} metric={mapMetric} selectedState={filters.state === 'All' ? null : Number(filters.state)} onSelect={(v) => update('state', v)} />
-          <aside className="ranking"><div><b>Highest {mapMetric === 'rate' ? 'rates' : 'counts'}</b><small>{mapMetric === 'rate' ? 'Fatalities per 100,000 people' : 'Total fatalities'}</small></div>{ranking.map((state, index) => <button key={state.id} onClick={() => update('state', filters.state === String(state.id) ? 'All' : String(state.id))}><span className="rank">{String(index + 1).padStart(2, '0')}</span><span><b>{state.name}</b><small>{number.format(state.count)} deaths</small></span><strong>{mapMetric === 'rate' ? decimal.format(state.rate) : number.format(state.count)}</strong></button>)}</aside>
+        <div className="map-grid"><USMap stateStats={stateStats} metric={mapMetric} selectedState={filters.state === 'All' ? null : Number(filters.state)} onSelect={(v) => updateState(String(v))} />
+          <aside className="ranking"><div><b>Highest {mapMetric === 'rate' ? 'rates' : 'counts'}</b><small>{mapMetric === 'rate' ? 'Fatalities per 100,000 people' : 'Total fatalities'}</small></div>{ranking.map((state, index) => <button key={state.id} onClick={() => updateState(filters.state === String(state.id) ? 'All' : String(state.id))}><span className="rank">{String(index + 1).padStart(2, '0')}</span><span><b>{state.name}</b><small>{number.format(state.count)} deaths</small></span><strong>{mapMetric === 'rate' ? decimal.format(state.rate) : number.format(state.count)}</strong></button>)}</aside>
         </div>
       </section>
+
+      <LocationExplorer raw={raw} C={C} F={F} filters={filters} setFilter={update} setState={updateState} filteredCrashes={filteredCrashes} countyStats={countyStats} countyRanking={countyRanking} selectedCrash={selectedCrash} setSelectedCrash={setSelectedCrash} countyById={countyById} stateById={stateById} />
 
       <section className="patterns" id="patterns">
         <div className="section-heading compact"><div><span className="eyebrow">Patterns in time</span><h2>Risk changes with the clock.</h2></div></div>
